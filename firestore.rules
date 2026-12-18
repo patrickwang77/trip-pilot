@@ -1,0 +1,356 @@
+rules_version = '2';
+
+// ===============================================================
+// Assumed Data Model
+// ===============================================================
+//
+// This security rules file assumes the following data structures:
+//
+// Collection: trips/{tripId}
+// Document ID: auto-generated trip ID
+// Fields:
+//   - title: string (required, 1..120 chars)
+//   - destination: string (required, 1..120 chars)
+//   - startDate: string (required, 10 chars, YYYY-MM-DD)
+//   - endDate: string (required, 10 chars, YYYY-MM-DD)
+//   - ownerId: string (required, 1..128 chars, immutable, matches creator UID)
+//   - memberIds: list<string> (required, 1..20 UIDs, must contain ownerId; immutable for non-owners)
+//   - members: map (optional, <= 20 entries of uid -> { displayName, photoURL?, role }; immutable for non-owners)
+//   - inviteCode: string (required, 4..12 chars; immutable for non-owners)
+//   - coordinates: map (optional, <= 10 keys)
+//   - flights: list (<= 50 items) or map (<= 20 keys) (optional)
+//   - days: list (optional, <= 60 items)
+//   - foodList: list (optional, <= 200 items)
+//   - souvenirList: list (optional, <= 200 items)
+//   - sharedChecklists: list (<= 200 items) or map (<= 20 keys) (optional)
+//   - returnNotices: map (<= 10 keys) or list (<= 100 items) (optional)
+//   - isSample: bool (optional)
+//   - createdAt: timestamp or ISO string <= 40 chars (optional, immutable once set)
+//   - updatedAt: timestamp or ISO string <= 40 chars (optional)
+//
+// Subcollection: trips/{tripId}/personalChecklists/{uid}
+// Document ID: user UID (must match request.auth.uid; strictly isolated per user)
+// Fields:
+//   - preTrip: list (optional, <= 200 items)
+//   - returnTrip: list (optional, <= 200 items)
+//   - uid: string (optional, must match {uid}, immutable once set)
+//   - createdAt: timestamp or ISO string <= 40 chars (optional, immutable once set)
+//   - updatedAt: timestamp or ISO string <= 40 chars (optional)
+//
+// Subcollection: trips/{tripId}/guideMessages/{messageId}
+// Document ID: auto-generated message ID
+// Fields:
+//   - role: string (required, 'user' or 'assistant', immutable)
+//   - content: string (required, 1..20000 chars, immutable)
+//   - authorUid: string (required, 1..128 chars, matches creator UID, immutable)
+//   - authorName: string (optional, 1..100 chars, immutable)
+//   - proposedActions: list (<= 50 items) or map (<= 20 keys) (optional, immutable)
+//   - proposedActionsApplied: bool (optional, mutable by trip members for UI state)
+//   - sources: list (<= 30 items of { title, url }) (optional, immutable)
+//   - createdAt: timestamp or ISO string <= 40 chars (optional, immutable once set)
+//   - updatedAt: timestamp or ISO string <= 40 chars (optional)
+//
+// Collection: tripInvites/{inviteCode}
+// Document ID: invite code
+// Access: Server-only via Firebase Admin SDK (all client reads/writes denied)
+//
+// Collection: allowedUsers/{email}
+// Document ID: normalized lowercase email address
+// Fields:
+//   - email: string
+//   - role: string ('admin' | 'allowlisted')
+//   - note: string (optional)
+//   - addedBy: string
+//   - addedAt: string
+//   - updatedAt: string
+// Access: Server-only via Firebase Admin SDK / /api/admin/allowlist (all client reads/writes denied)
+//
+// ===============================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===============================================================
+    // Helper Functions
+    // ===============================================================
+
+    // Check if the user is authenticated
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    // Check if the authenticated user has a verified email present in the server-managed allowlist
+    function isAllowlisted() {
+      return isAuthenticated() &&
+        request.auth.token.email_verified == true &&
+        request.auth.token.email is string &&
+        request.auth.token.email.size() > 0 &&
+        exists(/databases/$(database)/documents/allowedUsers/$(request.auth.token.email.lower()));
+    }
+
+    // Check if the authenticated user matches the given userId
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    // Validate required fields exist on the incoming document
+    function hasRequiredFields(fields) {
+      return request.resource.data.keys().hasAll(fields);
+    }
+
+    // Validate that the incoming document contains only allowed fields
+    function hasOnlyAllowedFields(fields) {
+      return request.resource.data.keys().hasOnly(fields);
+    }
+
+    // Validate that none of the specified immutable fields were added, modified, or removed
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    // Validate string type and length bounds
+    function validStringValue(val, minLen, maxLen) {
+      return val is string && val.size() >= minLen && val.size() <= maxLen;
+    }
+
+    // Validate YYYY-MM-DD date string format (10 chars)
+    function isValidDateYMD(dateStr) {
+      return dateStr is string &&
+        dateStr.size() == 10 &&
+        dateStr.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$');
+    }
+
+    // Validate timestamp or bounded ISO-8601 date string
+    function isValidTimestampOrIso(val) {
+      return val is timestamp || (val is string && val.size() >= 1 && val.size() <= 40);
+    }
+
+    // Check if the parent trip exists and the current allowlisted user is a member
+    function isTripMember(tripId) {
+      return isAllowlisted() &&
+        exists(/databases/$(database)/documents/trips/$(tripId)) &&
+        request.auth.uid in get(/databases/$(database)/documents/trips/$(tripId)).data.memberIds;
+    }
+
+    // Check if the parent trip exists and the current allowlisted user is the trip owner
+    function isTripOwner(tripId) {
+      return isAllowlisted() &&
+        exists(/databases/$(database)/documents/trips/$(tripId)) &&
+        get(/databases/$(database)/documents/trips/$(tripId)).data.ownerId == request.auth.uid;
+    }
+
+    // ===============================================================
+    // Domain Validators (Used in BOTH create and update)
+    // ===============================================================
+
+    function isValidTrip(data) {
+      return hasOnlyAllowedFields([
+          'title',
+          'destination',
+          'startDate',
+          'endDate',
+          'ownerId',
+          'memberIds',
+          'members',
+          'inviteCode',
+          'coordinates',
+          'flights',
+          'days',
+          'foodList',
+          'souvenirList',
+          'sharedChecklists',
+          'returnNotices',
+          'isSample',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        hasRequiredFields([
+          'title',
+          'destination',
+          'startDate',
+          'endDate',
+          'ownerId',
+          'memberIds',
+          'inviteCode'
+        ]) &&
+        validStringValue(data.title, 1, 120) &&
+        validStringValue(data.destination, 1, 120) &&
+        isValidDateYMD(data.startDate) &&
+        isValidDateYMD(data.endDate) &&
+        validStringValue(data.ownerId, 1, 128) &&
+        data.memberIds is list &&
+        data.memberIds.size() >= 1 &&
+        data.memberIds.size() <= 20 &&
+        data.memberIds[0] is string &&
+        data.memberIds[0].size() >= 1 &&
+        data.memberIds[0].size() <= 128 &&
+        data.ownerId in data.memberIds &&
+        validStringValue(data.inviteCode, 4, 12) &&
+        (!('members' in data) || (data.members is map && data.members.size() <= 20)) &&
+        (!('coordinates' in data) || (data.coordinates is map && data.coordinates.size() <= 10)) &&
+        (!('flights' in data) ||
+          ((data.flights is list && data.flights.size() <= 50) ||
+           (data.flights is map && data.flights.size() <= 20))) &&
+        (!('days' in data) || (data.days is list && data.days.size() <= 60)) &&
+        (!('foodList' in data) || (data.foodList is list && data.foodList.size() <= 200)) &&
+        (!('souvenirList' in data) || (data.souvenirList is list && data.souvenirList.size() <= 200)) &&
+        (!('sharedChecklists' in data) ||
+          ((data.sharedChecklists is list && data.sharedChecklists.size() <= 200) ||
+           (data.sharedChecklists is map && data.sharedChecklists.size() <= 20))) &&
+        (!('returnNotices' in data) ||
+          ((data.returnNotices is map && data.returnNotices.size() <= 10) ||
+           (data.returnNotices is list && data.returnNotices.size() <= 100))) &&
+        (!('isSample' in data) || data.isSample is bool) &&
+        (!('createdAt' in data) || isValidTimestampOrIso(data.createdAt)) &&
+        (!('updatedAt' in data) || isValidTimestampOrIso(data.updatedAt));
+    }
+
+    function isValidPersonalChecklist(data, uid) {
+      return hasOnlyAllowedFields([
+          'preTrip',
+          'returnTrip',
+          'uid',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        (!('uid' in data) || (data.uid is string && data.uid == uid)) &&
+        (!('preTrip' in data) || (data.preTrip is list && data.preTrip.size() <= 200)) &&
+        (!('returnTrip' in data) || (data.returnTrip is list && data.returnTrip.size() <= 200)) &&
+        (!('createdAt' in data) || isValidTimestampOrIso(data.createdAt)) &&
+        (!('updatedAt' in data) || isValidTimestampOrIso(data.updatedAt));
+    }
+
+    function isValidGuideMessage(data) {
+      return hasOnlyAllowedFields([
+          'role',
+          'content',
+          'authorUid',
+          'authorName',
+          'proposedActions',
+          'proposedActionsApplied',
+          'sources',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        hasRequiredFields(['role', 'content', 'authorUid']) &&
+        data.role in ['user', 'assistant'] &&
+        validStringValue(data.content, 1, 20000) &&
+        validStringValue(data.authorUid, 1, 128) &&
+        (!('authorName' in data) || validStringValue(data.authorName, 1, 100)) &&
+        (!('proposedActions' in data) ||
+          ((data.proposedActions is list && data.proposedActions.size() <= 50) ||
+           (data.proposedActions is map && data.proposedActions.size() <= 20))) &&
+        (!('proposedActionsApplied' in data) || data.proposedActionsApplied is bool) &&
+        (!('sources' in data) || (data.sources is list && data.sources.size() <= 30)) &&
+        (!('createdAt' in data) || isValidTimestampOrIso(data.createdAt)) &&
+        (!('updatedAt' in data) || isValidTimestampOrIso(data.updatedAt));
+    }
+
+    // ===============================================================
+    // Collection Rules
+    // ===============================================================
+
+    // 1. Trips Collection
+    match /trips/{tripId} {
+      // Only allowlisted trip members can read (get or query/list with array-contains memberIds)
+      allow read: if isAllowlisted() && request.auth.uid in resource.data.memberIds;
+
+      // Any allowlisted user can create a trip with themselves as ownerId and in memberIds
+      allow create: if isAllowlisted() &&
+        isValidTrip(request.resource.data) &&
+        request.resource.data.ownerId == request.auth.uid &&
+        request.auth.uid in request.resource.data.memberIds;
+
+      // Allowlisted trip members can update trip content; ownerId and createdAt are immutable.
+      // Non-owners cannot alter membership (memberIds, members) or inviteCode.
+      // Owners can update membership on client only while keeping ownerId in memberIds.
+      allow update: if isAllowlisted() &&
+        request.auth.uid in resource.data.memberIds &&
+        isValidTrip(request.resource.data) &&
+        request.resource.data.ownerId == resource.data.ownerId &&
+        (!('createdAt' in resource.data) ||
+          ('createdAt' in request.resource.data &&
+           request.resource.data.createdAt == resource.data.createdAt)) &&
+        (
+          resource.data.ownerId == request.auth.uid ||
+          (
+            request.resource.data.memberIds == resource.data.memberIds &&
+            areImmutableFieldsUnchanged(['memberIds', 'members', 'inviteCode'])
+          )
+        );
+
+      // Only the allowlisted trip owner can delete the trip
+      allow delete: if isAllowlisted() && resource.data.ownerId == request.auth.uid;
+
+      // 2. Personal Checklists Subcollection (strictly isolated per allowlisted member)
+      match /personalChecklists/{uid} {
+        allow read: if isAllowlisted() && isOwner(uid) && isTripMember(tripId);
+
+        allow create: if isAllowlisted() &&
+          isOwner(uid) &&
+          isTripMember(tripId) &&
+          isValidPersonalChecklist(request.resource.data, uid);
+
+        allow update: if isAllowlisted() &&
+          isOwner(uid) &&
+          isTripMember(tripId) &&
+          isValidPersonalChecklist(request.resource.data, uid) &&
+          (!('uid' in resource.data) ||
+            ('uid' in request.resource.data &&
+             request.resource.data.uid == resource.data.uid)) &&
+          (!('createdAt' in resource.data) ||
+            ('createdAt' in request.resource.data &&
+             request.resource.data.createdAt == resource.data.createdAt));
+
+        allow delete: if isAllowlisted() && isOwner(uid) && isTripMember(tripId);
+      }
+
+      // 3. AI Guide Messages Subcollection
+      match /guideMessages/{messageId} {
+        allow read: if isAllowlisted() && isTripMember(tripId);
+
+        allow create: if isAllowlisted() &&
+          isTripMember(tripId) &&
+          isValidGuideMessage(request.resource.data) &&
+          request.resource.data.authorUid == request.auth.uid;
+
+        // Only UI application state (proposedActionsApplied, updatedAt) can be updated;
+        // core message fields remain strictly immutable.
+        allow update: if isAllowlisted() &&
+          isTripMember(tripId) &&
+          isValidGuideMessage(request.resource.data) &&
+          areImmutableFieldsUnchanged([
+            'role',
+            'content',
+            'authorUid',
+            'authorName',
+            'proposedActions',
+            'sources',
+            'createdAt'
+          ]) &&
+          request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+            'proposedActionsApplied',
+            'updatedAt'
+          ]);
+
+        // Only the allowlisted trip owner can delete guide messages (e.g., during trip cleanup)
+        allow delete: if isAllowlisted() && isTripOwner(tripId);
+      }
+    }
+
+    // 4. Trip Invites Collection (Server-only via Firebase Admin SDK)
+    match /tripInvites/{inviteCode} {
+      allow read, write: if false;
+    }
+
+    // 5. Server-only allowlist (managed exclusively via Firebase Admin SDK / /api/admin/allowlist)
+    match /allowedUsers/{email} {
+      allow read, write: if false;
+    }
+
+    // 6. Default Deny Catch-All
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

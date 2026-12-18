@@ -1,0 +1,44 @@
+{
+  "apphosting": {
+    "backendId": "trippilot-ai",
+    "rootDir": "/",
+    "ignore": [
+      "node_modules",
+      ".git",
+      ".env",
+      ".env.local",
+      ".env.*.local",
+      "firebase-debug.log",
+      "firebase-debug.*.log",
+      ".next"
+    ]
+  },
+  "firestore": {
+    "rules": "firestore.rules",
+    "indexes": "firestore.indexes.json"
+  },
+  "auth": {
+    "providers": {
+      "googleSignIn": {
+        "oAuthBrandDisplayName": "TripPilot AI",
+        "supportEmail": "support@example.com",
+        "authorizedRedirectUris": [
+          "https://your-firebase-project-id.firebaseapp.com/__/auth/handler",
+          "http://localhost:3000"
+        ]
+      }
+    }
+  },
+  "emulators": {
+    "auth": {
+      "port": 9099
+    },
+    "firestore": {
+      "port": 8080
+    },
+    "ui": {
+      "enabled": true
+    },
+    "singleProjectMode": true
+  }
+}
