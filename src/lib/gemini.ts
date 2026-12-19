@@ -14,7 +14,7 @@ export type InteractionContentBlock =
     }
   | { type: "document"; data: string; mime_type: "application/pdf" };
 
-export const GEMINI_MODEL = "gemini-4-hydrogen";
+export const GEMINI_MODEL = "gemini-helium";
 
 export function isGeminiConfigured(): boolean {
   return Boolean(process.env.GEMINI_API_KEY?.trim());
